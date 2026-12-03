@@ -1,0 +1,2038 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>통계학 인터랙티브 실험실 (Statistics Lab)</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    @import url('https://cdn.jsdelivr.net/gh/orioncactus/pretendard/dist/web/static/pretendard.css');
+    body {
+      font-family: 'Pretendard', -apple-system, BlinkMacSystemFont, system-ui, Roboto, sans-serif;
+    }
+    input[type="range"] {
+      accent-color: #2563eb;
+    }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-900 antialiased selection:bg-blue-100 selection:text-blue-900">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useMemo, useRef, useCallback } = React;
+
+    // ============================================================================
+    // 수학 및 통계 유틸리티 함수 (NaN / Infinity 방어 로직 포함)
+    // ============================================================================
+    const safeNum = (val, fallback = 0) => (Number.isFinite(val) ? val : fallback);
+
+    // 표준정규분포 PDF
+    function normalPDF(x, mean = 0, sd = 1) {
+      if (sd <= 0) return 0;
+      const z = (x - mean) / sd;
+      return Math.exp(-0.5 * z * z) / (sd * Math.sqrt(2 * Math.PI));
+    }
+
+    // 표준정규분포 CDF (Abramowitz & Stegun 7.1.26 근사)
+    function normalCDF(x, mean = 0, sd = 1) {
+      if (sd <= 0) return x < mean ? 0 : 1;
+      const z = (x - mean) / sd;
+      if (z < -8) return 0;
+      if (z > 8) return 1;
+      const sign = z < 0 ? -1 : 1;
+      const absZ = Math.abs(z) / Math.sqrt(2);
+      const t = 1 / (1 + 0.3275911 * absZ);
+      const a1 = 0.254829592;
+      const a2 = -0.284496736;
+      const a3 = 1.421413741;
+      const a4 = -1.453152027;
+      const a5 = 1.061405429;
+      const erf = 1 - (((((a5 * t + a4) * t + a3) * t + a2) * t + a1) * t) * Math.exp(-absZ * absZ);
+      return 0.5 * (1 + sign * erf);
+    }
+
+    // 표준정규분포 역함수 (Acklam 근사)
+    function normalInv(p) {
+      if (p <= 0) return -Infinity;
+      if (p >= 1) return Infinity;
+      if (p === 0.5) return 0;
+
+      const a = [
+        -3.969683028665376e+01, 2.209460984245205e+02,
+        -2.759285104469687e+02, 1.383577518672690e+02,
+        -3.066479806614716e+01, 2.506628277459239e+00
+      ];
+      const b = [
+        -5.447609879822406e+01, 1.615858368580409e+02,
+        -1.556989798598866e+02, 6.680131188771972e+01,
+        -1.328068155288572e+01
+      ];
+      const c = [
+        -7.784894002430293e-03, -3.223964580411365e-01,
+        -2.400758277161838e+00, -2.549732539343734e+00,
+        4.374664141464968e+00, 2.938163982698783e+00
+      ];
+      const d = [
+        7.784695709041462e-03, 3.224671290700398e-01,
+        2.445134137142996e+00, 3.754408661907416e+00
+      ];
+
+      const pLow = 0.02425;
+      const pHigh = 1 - pLow;
+      let q, r;
+
+      if (p < pLow) {
+        q = Math.sqrt(-2 * Math.log(p));
+        return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) /
+               ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1);
+      } else if (p <= pHigh) {
+        q = p - 0.5;
+        r = q * q;
+        return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q /
+               (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1);
+      } else {
+        q = Math.sqrt(-2 * Math.log(1 - p));
+        return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) /
+                ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1);
+      }
+    }
+
+    // Box-Muller 표준정규 난수
+    function randNormal(mean = 0, sd = 1) {
+      let u = 0, v = 0;
+      while (u === 0) u = Math.random();
+      while (v === 0) v = Math.random();
+      const z = Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
+      return mean + sd * z;
+    }
+
+    // ============================================================================
+    // 모듈 1: 중심극한정리(CLT) & 표본분포 실험실
+    // ============================================================================
+    const POP_CONFIGS = {
+      normal: {
+        name: '정규분포 (Normal)',
+        desc: '대칭적인 종 모양 분포 N(50, 15²)',
+        mean: 50,
+        sd: 15,
+        domain: [0, 100],
+        pdf: (x) => normalPDF(x, 50, 15),
+        sample: () => randNormal(50, 15),
+      },
+      exponential: {
+        name: '지수분포 (Exponential)',
+        desc: '우측 꼬리가 긴 비대칭 분포 Exp(λ=1/25)',
+        mean: 25,
+        sd: 25,
+        domain: [0, 100],
+        pdf: (x) => (x < 0 ? 0 : (1 / 25) * Math.exp(-x / 25)),
+        sample: () => {
+          let u = 0;
+          while (u === 0) u = Math.random();
+          return -25 * Math.log(u);
+        },
+      },
+      uniform: {
+        name: '균등분포 (Uniform)',
+        desc: '모든 구간의 확률밀도가 일정한 분포 U(10, 90)',
+        mean: 50,
+        sd: 80 / Math.sqrt(12), // ≈ 23.094
+        domain: [0, 100],
+        pdf: (x) => (x >= 10 && x <= 90 ? 1 / 80 : 0),
+        sample: () => 10 + Math.random() * 80,
+      },
+      bimodal: {
+        name: '이봉분포 (Bimodal)',
+        desc: '두 개의 봉우리가 있는 혼합 정규분포 0.5·N(25, 7²) + 0.5·N(75, 7²)',
+        mean: 50,
+        sd: Math.sqrt(49 + 625), // ≈ 25.9615
+        domain: [0, 100],
+        pdf: (x) => 0.5 * normalPDF(x, 25, 7) + 0.5 * normalPDF(x, 75, 7),
+        sample: () => (Math.random() < 0.5 ? randNormal(25, 7) : randNormal(75, 7)),
+      },
+    };
+
+    function ModuleCLT() {
+      const [distType, setDistType] = useState('exponential');
+      const [sampleSize, setSampleSize] = useState(30);
+      const [numTrials, setNumTrials] = useState(1000);
+      const [sampleMeans, setSampleMeans] = useState([]);
+      const [lastSample, setLastSample] = useState([]);
+
+      const pop = POP_CONFIGS[distType];
+
+      const drawOneSample = useCallback((n, type) => {
+        const cfg = POP_CONFIGS[type];
+        let sum = 0;
+        const arr = [];
+        for (let i = 0; i < n; i++) {
+          const val = cfg.sample();
+          arr.push(val);
+          sum += val;
+        }
+        return { mean: sum / n, values: arr };
+      }, []);
+
+      const runFullSimulation = useCallback((n = sampleSize, trials = numTrials, type = distType) => {
+        const means = new Array(trials);
+        let latest = [];
+        for (let t = 0; t < trials; t++) {
+          const res = drawOneSample(n, type);
+          means[t] = res.mean;
+          if (t === trials - 1) latest = res.values;
+        }
+        setSampleMeans(means);
+        setLastSample(latest);
+      }, [sampleSize, numTrials, distType, drawOneSample]);
+
+      useEffect(() => {
+        runFullSimulation(sampleSize, numTrials, distType);
+      }, [distType, sampleSize, numTrials, runFullSimulation]);
+
+      const handleSingleDraw = () => {
+        const res = drawOneSample(sampleSize, distType);
+        setSampleMeans((prev) => [...prev, res.mean]);
+        setLastSample(res.values);
+      };
+
+      const handleReset = () => {
+        setSampleMeans([]);
+        setLastSample([]);
+      };
+
+      // 요약 통계량 계산
+      const stats = useMemo(() => {
+        const count = sampleMeans.length;
+        const theoMean = pop.mean;
+        const theoSE = pop.sd / Math.sqrt(Math.max(1, sampleSize));
+
+        if (count === 0) {
+          return { count: 0, theoMean, empMean: 0, theoSE, empSE: 0, skewness: 0 };
+        }
+
+        let sum = 0;
+        for (let i = 0; i < count; i++) sum += sampleMeans[i];
+        const empMean = sum / count;
+
+        if (count < 2) {
+          return { count, theoMean, empMean, theoSE, empSE: 0, skewness: 0 };
+        }
+
+        let m2 = 0;
+        let m3 = 0;
+        for (let i = 0; i < count; i++) {
+          const d = sampleMeans[i] - empMean;
+          m2 += d * d;
+          m3 += d * d * d;
+        }
+        const variance = m2 / (count - 1);
+        const empSE = Math.sqrt(variance);
+        const popVar = m2 / count;
+        const skewness = popVar > 1e-12 ? (m3 / count) / Math.pow(popVar, 1.5) : 0;
+
+        return {
+          count,
+          theoMean: safeNum(theoMean),
+          empMean: safeNum(empMean),
+          theoSE: safeNum(theoSE),
+          empSE: safeNum(empSE),
+          skewness: safeNum(skewness),
+        };
+      }, [sampleMeans, pop, sampleSize]);
+
+      // 상단 모집단 PDF 차트 데이터
+      const popChart = useMemo(() => {
+        const W = 680, H = 190;
+        const pad = { top: 20, right: 24, bottom: 32, left: 44 };
+        const innerW = W - pad.left - pad.right;
+        const innerH = H - pad.top - pad.bottom;
+        const [minX, maxX] = pop.domain;
+        const steps = 160;
+        const pts = [];
+        let maxY = 0;
+        for (let i = 0; i <= steps; i++) {
+          const x = minX + ((maxX - minX) * i) / steps;
+          const y = pop.pdf(x);
+          if (y > maxY) maxY = y;
+          pts.push({ x, y });
+        }
+        maxY = maxY > 0 ? maxY * 1.15 : 0.05;
+
+        const scaleX = (x) => pad.left + ((x - minX) / (maxX - minX)) * innerW;
+        const scaleY = (y) => pad.top + innerH - (y / maxY) * innerH;
+
+        const pathD = pts
+          .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${scaleX(p.x).toFixed(1)} ${scaleY(p.y).toFixed(1)}`)
+          .join(' ');
+        const areaD = `${pathD} L ${scaleX(maxX).toFixed(1)} ${scaleY(0).toFixed(1)} L ${scaleX(minX).toFixed(1)} ${scaleY(0).toFixed(1)} Z`;
+
+        return { W, H, pad, innerW, innerH, minX, maxX, maxY, scaleX, scaleY, pathD, areaD };
+      }, [pop]);
+
+      // 하단 표본평균 히스토그램 + 정규곡선 오버레이 데이터
+      const histChart = useMemo(() => {
+        const W = 680, H = 250;
+        const pad = { top: 22, right: 24, bottom: 34, left: 44 };
+        const innerW = W - pad.left - pad.right;
+        const innerH = H - pad.top - pad.bottom;
+        const [minX, maxX] = pop.domain;
+        const binCount = 40;
+        const binWidth = (maxX - minX) / binCount;
+        const bins = new Array(binCount).fill(0);
+
+        for (let i = 0; i < sampleMeans.length; i++) {
+          const val = sampleMeans[i];
+          const idx = Math.floor((val - minX) / binWidth);
+          if (idx >= 0 && idx < binCount) {
+            bins[idx]++;
+          }
+        }
+
+        const total = sampleMeans.length;
+        const densities = bins.map((c) => (total > 0 ? c / (total * binWidth) : 0));
+
+        const theoSE = Math.max(0.2, pop.sd / Math.sqrt(Math.max(1, sampleSize)));
+        const curvePts = [];
+        let maxCurveY = 0;
+        const steps = 180;
+        for (let i = 0; i <= steps; i++) {
+          const x = minX + ((maxX - minX) * i) / steps;
+          const y = normalPDF(x, pop.mean, theoSE);
+          if (y > maxCurveY) maxCurveY = y;
+          curvePts.push({ x, y });
+        }
+
+        const maxHistY = densities.length > 0 ? Math.max(...densities) : 0;
+        const maxY = Math.max(maxHistY, maxCurveY, 0.02) * 1.15;
+
+        const scaleX = (x) => pad.left + ((x - minX) / (maxX - minX)) * innerW;
+        const scaleY = (y) => pad.top + innerH - (y / maxY) * innerH;
+
+        const curveD = curvePts
+          .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${scaleX(p.x).toFixed(1)} ${scaleY(p.y).toFixed(1)}`)
+          .join(' ');
+
+        return { W, H, pad, innerW, innerH, minX, maxX, maxY, binWidth, densities, scaleX, scaleY, curveD };
+      }, [sampleMeans, pop, sampleSize]);
+
+      // 동적 인사이트
+      const insight = useMemo(() => {
+        if (stats.count === 0) {
+          return '시뮬레이션 데이터가 비어 있습니다. "전체 시뮬레이션 실행" 또는 "1회 추출"을 눌러 표본평균의 분포 변화를 관찰하세요.';
+        }
+        const skewAbs = Math.abs(stats.skewness);
+        const shapeNote =
+          distType === 'normal'
+            ? '원래 모집단이 정규분포이므로 표본 크기와 무관하게 표본평균도 항상 정규분포를 따릅니다.'
+            : sampleSize < 10
+            ? `현재 표본 크기(n=${sampleSize})가 작아 원래 ${pop.name.split(' ')[0]}의 비대칭성·형태가 남아 있습니다(왜도 ${stats.skewness.toFixed(2)}). n을 30 이상으로 높여보세요.`
+            : skewAbs < 0.25
+            ? `모집단이 비정규 분포임에도 n=${sampleSize}이 충분히 커서 왜도가 ${stats.skewness.toFixed(2)}로 0에 근접하며 이론적 정규분포 N(${pop.mean}, ${stats.theoSE.toFixed(2)}²)과 거의 일치합니다.`
+            : `n=${sampleSize}으로 커지면서 중심극한정리에 의해 분포가 종 모양으로 수렴 중이며, 표준오차는 σ/√n = ${stats.theoSE.toFixed(2)}로 축소되었습니다.`;
+        return shapeNote;
+      }, [stats, distType, sampleSize, pop]);
+
+      return (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          {/* 좌측 컨트롤 패널 */}
+          <div className="lg:col-span-4 space-y-5">
+            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-5">
+              <div>
+                <h2 className="text-base font-bold text-slate-800">모집단 및 추출 설정</h2>
+                <p className="text-xs text-slate-500 mt-0.5">모집단 형태와 표본 크기에 따른 표본평균 분포 수렴 확인</p>
+              </div>
+
+              {/* 모집단 분포 선택 */}
+              <div className="space-y-2">
+                <label className="block text-xs font-semibold text-slate-700">1. 모집단 분포 선택</label>
+                <div className="grid grid-cols-2 gap-2">
+                  {Object.entries(POP_CONFIGS).map(([key, cfg]) => (
+                    <button
+                      key={key}
+                      onClick={() => setDistType(key)}
+                      className={`px-3 py-2 rounded-lg text-xs font-medium border text-left transition ${
+                        distType === key
+                          ? 'bg-blue-50 border-blue-600 text-blue-700 font-semibold shadow-xs'
+                          : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                      }`}
+                    >
+                      {cfg.name.split(' ')[0]}
+                    </button>
+                  ))}
+                </div>
+                <p className="text-[11px] text-slate-500 bg-slate-50 px-2.5 py-1.5 rounded border border-slate-100">
+                  {pop.desc}
+                </p>
+              </div>
+
+              {/* 표본 크기 n */}
+              <div className="space-y-1.5">
+                <div className="flex justify-between items-center">
+                  <label className="text-xs font-semibold text-slate-700">2. 표본 크기 (n)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={sampleSize}
+                    onChange={(e) => setSampleSize(Math.min(100, Math.max(1, Number(e.target.value) || 1)))}
+                    className="w-16 text-right text-xs font-bold text-blue-700 bg-blue-50 border border-blue-200 rounded px-2 py-1"
+                  />
+                </div>
+                <input
+                  type="range"
+                  min={1}
+                  max={100}
+                  value={sampleSize}
+                  onChange={(e) => setSampleSize(Number(e.target.value))}
+                  className="w-full cursor-pointer"
+                />
+                <div className="flex justify-between text-[11px] text-slate-400">
+                  <span>n = 1 (원자료)</span>
+                  <span>n = 30 (경험적 기준)</span>
+                  <span>n = 100</span>
+                </div>
+              </div>
+
+              {/* 표본 추출 횟수 */}
+              <div className="space-y-1.5">
+                <div className="flex justify-between items-center">
+                  <label className="text-xs font-semibold text-slate-700">3. 표본 추출 횟수 (반복 수)</label>
+                  <input
+                    type="number"
+                    min={100}
+                    max={5000}
+                    step={100}
+                    value={numTrials}
+                    onChange={(e) => setNumTrials(Math.min(5000, Math.max(100, Number(e.target.value) || 100)))}
+                    className="w-20 text-right text-xs font-bold text-slate-700 bg-slate-100 border border-slate-200 rounded px-2 py-1"
+                  />
+                </div>
+                <input
+                  type="range"
+                  min={100}
+                  max={5000}
+                  step={100}
+                  value={numTrials}
+                  onChange={(e) => setNumTrials(Number(e.target.value))}
+                  className="w-full cursor-pointer"
+                />
+                <div className="flex justify-between text-[11px] text-slate-400">
+                  <span>100회</span>
+                  <span>2,500회</span>
+                  <span>5,000회</span>
+                </div>
+              </div>
+
+              {/* 실행 버튼 그룹 */}
+              <div className="pt-2 space-y-2">
+                <button
+                  onClick={() => runFullSimulation()}
+                  className="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-lg shadow-xs transition cursor-pointer"
+                >
+                  전체 시뮬레이션 실행 ({numTrials.toLocaleString()}회)
+                </button>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    onClick={handleSingleDraw}
+                    className="py-2 px-3 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-xs font-semibold rounded-lg transition cursor-pointer"
+                  >
+                    + 1회 추출 (누적)
+                  </button>
+                  <button
+                    onClick={handleReset}
+                    className="py-2 px-3 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-lg transition cursor-pointer"
+                  >
+                    초기화
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* 방금 추출된 표본 미리보기 */}
+            <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+              <div className="flex justify-between items-center mb-2">
+                <span className="text-xs font-semibold text-slate-700">최근 1회 추출 표본 (n={lastSample.length})</span>
+                {lastSample.length > 0 && (
+                  <span className="text-xs font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded">
+                    X̄ = {(lastSample.reduce((a, b) => a + b, 0) / lastSample.length).toFixed(2)}
+                  </span>
+                )}
+              </div>
+              {lastSample.length > 0 ? (
+                <div className="flex flex-wrap gap-1 max-h-24 overflow-y-auto">
+                  {lastSample.slice(0, 24).map((v, i) => (
+                    <span key={i} className="text-[11px] font-mono bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded">
+                      {v.toFixed(1)}
+                    </span>
+                  ))}
+                  {lastSample.length > 24 && (
+                    <span className="text-[11px] text-slate-400 px-1 py-0.5">+{lastSample.length - 24}개...</span>
+                  )}
+                </div>
+              ) : (
+                <p className="text-xs text-slate-400">추출된 표본이 없습니다.</p>
+              )}
+            </div>
+          </div>
+
+          {/* 우측 시각화 및 통계 카드 */}
+          <div className="lg:col-span-8 space-y-5">
+            {/* 상단 통계 요약 카드 3종 */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+                <div className="text-xs font-medium text-slate-500">평균 비교 (모집단 μ vs 표본평균들의 평균)</div>
+                <div className="mt-2 flex items-baseline justify-between">
+                  <div>
+                    <span className="text-[11px] text-slate-400 block">이론 μ</span>
+                    <span className="text-xl font-bold text-slate-800">{stats.theoMean.toFixed(2)}</span>
+                  </div>
+                  <div className="text-right">
+                    <span className="text-[11px] text-blue-500 block">실제 E(X̄)</span>
+                    <span className="text-xl font-bold text-blue-600">
+                      {stats.count > 0 ? stats.empMean.toFixed(2) : '-'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+                <div className="text-xs font-medium text-slate-500">표준오차 (이론 σ/√n vs 실제 SD(X̄))</div>
+                <div className="mt-2 flex items-baseline justify-between">
+                  <div>
+                    <span className="text-[11px] text-slate-400 block">이론 SE</span>
+                    <span className="text-xl font-bold text-slate-800">{stats.theoSE.toFixed(2)}</span>
+                  </div>
+                  <div className="text-right">
+                    <span className="text-[11px] text-indigo-500 block">실제 SD</span>
+                    <span className="text-xl font-bold text-indigo-600">
+                      {stats.count > 1 ? stats.empSE.toFixed(2) : '-'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+                <div className="text-xs font-medium text-slate-500">표본평균 분포의 왜도 (Skewness)</div>
+                <div className="mt-2 flex items-baseline justify-between">
+                  <span className="text-2xl font-bold text-slate-800">
+                    {stats.count > 1 ? stats.skewness.toFixed(3) : '-'}
+                  </span>
+                  <span className="text-xs font-medium px-2 py-0.5 rounded bg-slate-100 text-slate-600">
+                    누적 {stats.count.toLocaleString()}회
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* 차트 영역 */}
+            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-4">
+              {/* 상단: 모집단 PDF */}
+              <div>
+                <div className="flex flex-wrap justify-between items-center mb-1">
+                  <h3 className="text-sm font-bold text-slate-800">
+                    모집단 확률밀도함수 (PDF) — {pop.name}
+                  </h3>
+                  <div className="text-xs text-slate-500 flex gap-3">
+                    <span>모평균 μ = <strong className="text-slate-800">{pop.mean.toFixed(1)}</strong></span>
+                    <span>모표준편차 σ = <strong className="text-slate-800">{pop.sd.toFixed(2)}</strong></span>
+                  </div>
+                </div>
+                <svg viewBox={`0 0 ${popChart.W} ${popChart.H}`} className="w-full h-auto overflow-visible">
+                  {/* Y축 그리드 */}
+                  {[0, 0.5, 1].map((t, i) => {
+                    const yVal = popChart.maxY * t;
+                    const yPos = popChart.scaleY(yVal);
+                    return (
+                      <g key={i}>
+                        <line
+                          x1={popChart.pad.left}
+                          x2={popChart.W - popChart.pad.right}
+                          y1={yPos}
+                          y2={yPos}
+                          stroke="#f1f5f9"
+                          strokeWidth="1"
+                        />
+                        <text x={popChart.pad.left - 6} y={yPos + 3} textAnchor="end" className="text-[10px] fill-slate-400">
+                          {yVal.toFixed(3)}
+                        </text>
+                      </g>
+                    );
+                  })}
+                  {/* PDF 영역 및 곡선 */}
+                  <path d={popChart.areaD} fill="rgba(148, 163, 184, 0.2)" />
+                  <path d={popChart.pathD} fill="none" stroke="#475569" strokeWidth="2.2" />
+                  {/* 모평균 수직선 */}
+                  <line
+                    x1={popChart.scaleX(pop.mean)}
+                    x2={popChart.scaleX(pop.mean)}
+                    y1={popChart.pad.top}
+                    y2={popChart.H - popChart.pad.bottom}
+                    stroke="#dc2626"
+                    strokeWidth="1.5"
+                    strokeDasharray="4 3"
+                  />
+                  <text
+                    x={popChart.scaleX(pop.mean) + 5}
+                    y={popChart.pad.top + 12}
+                    className="text-[11px] font-semibold fill-red-600"
+                  >
+                    μ = {pop.mean}
+                  </text>
+                  {/* X축 눈금 */}
+                  {[0, 20, 40, 60, 80, 100].map((tick) => (
+                    <g key={tick}>
+                      <line
+                        x1={popChart.scaleX(tick)}
+                        x2={popChart.scaleX(tick)}
+                        y1={popChart.H - popChart.pad.bottom}
+                        y2={popChart.H - popChart.pad.bottom + 4}
+                        stroke="#cbd5e1"
+                      />
+                      <text
+                        x={popChart.scaleX(tick)}
+                        y={popChart.H - popChart.pad.bottom + 16}
+                        textAnchor="middle"
+                        className="text-[10px] fill-slate-500"
+                      >
+                        {tick}
+                      </text>
+                    </g>
+                  ))}
+                </svg>
+              </div>
+
+              <hr className="border-slate-100" />
+
+              {/* 하단: 표본평균 히스토그램 + 정규분포 오버레이 */}
+              <div>
+                <div className="flex flex-wrap justify-between items-center mb-1 gap-2">
+                  <h3 className="text-sm font-bold text-slate-800">
+                    표본평균(X̄)의 표본분포 히스토그램 (n = {sampleSize})
+                  </h3>
+                  <div className="flex items-center gap-4 text-xs">
+                    <span className="flex items-center gap-1.5 text-slate-600">
+                      <span className="w-3 h-3 rounded-xs bg-blue-500/75 inline-block"></span>
+                      시뮬레이션 표본평균 히스토그램
+                    </span>
+                    <span className="flex items-center gap-1.5 text-slate-600">
+                      <span className="w-4 border-t-2 border-dashed border-rose-600 inline-block"></span>
+                      이론적 정규곡선 N(μ, σ²/n)
+                    </span>
+                  </div>
+                </div>
+                <svg viewBox={`0 0 ${histChart.W} ${histChart.H}`} className="w-full h-auto overflow-visible">
+                  {[0, 0.25, 0.5, 0.75, 1].map((t, i) => {
+                    const yVal = histChart.maxY * t;
+                    const yPos = histChart.scaleY(yVal);
+                    return (
+                      <g key={i}>
+                        <line
+                          x1={histChart.pad.left}
+                          x2={histChart.W - histChart.pad.right}
+                          y1={yPos}
+                          y2={yPos}
+                          stroke="#f1f5f9"
+                          strokeWidth="1"
+                        />
+                        <text x={histChart.pad.left - 6} y={yPos + 3} textAnchor="end" className="text-[10px] fill-slate-400">
+                          {yVal.toFixed(2)}
+                        </text>
+                      </g>
+                    );
+                  })}
+
+                  {/* 히스토그램 막대 */}
+                  {histChart.densities.map((d, idx) => {
+                    const x0 = histChart.minX + idx * histChart.binWidth;
+                    const x1 = x0 + histChart.binWidth;
+                    const px0 = histChart.scaleX(x0);
+                    const px1 = histChart.scaleX(x1);
+                    const py = histChart.scaleY(d);
+                    const baseY = histChart.H - histChart.pad.bottom;
+                    const barH = Math.max(0, baseY - py);
+                    return (
+                      <rect
+                        key={idx}
+                        x={px0 + 0.5}
+                        y={py}
+                        width={Math.max(1, px1 - px0 - 1)}
+                        height={barH}
+                        fill="rgba(59, 130, 246, 0.72)"
+                        rx="1"
+                      />
+                    );
+                  })}
+
+                  {/* 이론적 정규분포 곡선 오버레이 */}
+                  <path
+                    d={histChart.curveD}
+                    fill="none"
+                    stroke="#e11d48"
+                    strokeWidth="2.4"
+                    strokeDasharray="6 4"
+                  />
+
+                  {/* X축 눈금 */}
+                  {[0, 20, 40, 60, 80, 100].map((tick) => (
+                    <g key={tick}>
+                      <line
+                        x1={histChart.scaleX(tick)}
+                        x2={histChart.scaleX(tick)}
+                        y1={histChart.H - histChart.pad.bottom}
+                        y2={histChart.H - histChart.pad.bottom + 4}
+                        stroke="#cbd5e1"
+                      />
+                      <text
+                        x={histChart.scaleX(tick)}
+                        y={histChart.H - histChart.pad.bottom + 16}
+                        textAnchor="middle"
+                        className="text-[10px] fill-slate-500"
+                      >
+                        {tick}
+                      </text>
+                    </g>
+                  ))}
+                </svg>
+              </div>
+            </div>
+
+            {/* 한 줄 통계 인사이트 */}
+            <div className="bg-blue-50/80 border border-blue-200 rounded-xl px-4 py-3 flex items-start gap-3">
+              <span className="text-xs font-bold uppercase tracking-wider bg-blue-600 text-white px-2 py-0.5 rounded mt-0.5 shrink-0">
+                인사이트
+              </span>
+              <p className="text-xs sm:text-sm text-blue-950 leading-relaxed font-medium">{insight}</p>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    // ============================================================================
+    // 모듈 2: 베이즈 정리 & 선별검사 시뮬레이터
+    // ============================================================================
+    function ModuleBayes() {
+      const [prevalence, setPrevalence] = useState(1.0); // %
+      const [sensitivity, setSensitivity] = useState(95.0); // %
+      const [specificity, setSpecificity] = useState(95.0); // %
+      const canvasRef = useRef(null);
+
+      const calc = useMemo(() => {
+        const N = 10000;
+        const pD = prevalence / 100;
+        const sens = sensitivity / 100;
+        const spec = specificity / 100;
+
+        const diseased = N * pD;
+        const healthy = N * (1 - pD);
+
+        const tpExact = diseased * sens;
+        const fnExact = diseased * (1 - sens);
+        const tnExact = healthy * spec;
+        const fpExact = healthy * (1 - spec);
+
+        // 10,000명 정수 분할 (반올림 보정으로 합이 정확히 10,000이 되도록)
+        const tp = Math.round(tpExact);
+        const fn = Math.round(fnExact);
+        const fp = Math.round(fpExact);
+        const tn = Math.max(0, N - tp - fn - fp);
+
+        const totalPos = tpExact + fpExact;
+        const totalNeg = tnExact + fnExact;
+
+        const ppv = totalPos > 0 ? (tpExact / totalPos) * 100 : 0;
+        const npv = totalNeg > 0 ? (tnExact / totalNeg) * 100 : 0;
+        const fpr = (1 - spec) * 100;
+
+        return {
+          N,
+          diseased: Math.round(diseased),
+          healthy: Math.round(healthy),
+          tp,
+          fp,
+          fn,
+          tn,
+          ppv: safeNum(ppv),
+          npv: safeNum(npv),
+          fpr: safeNum(fpr),
+        };
+      }, [prevalence, sensitivity, specificity]);
+
+      // 100x100 아이콘 어레이 (10,000명) Canvas 렌더링
+      useEffect(() => {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+        const dpr = window.devicePixelRatio || 1;
+        const size = 420;
+        canvas.width = size * dpr;
+        canvas.height = size * dpr;
+        ctx.scale(dpr, dpr);
+
+        ctx.clearRect(0, 0, size, size);
+        const grid = 100;
+        const cell = size / grid;
+        const pad = 0.55;
+
+        // 순서: TP(빨강/진홍), FN(주황), FP(앰버/노랑), TN(슬레이트 블루/연회색)
+        const { tp, fn, fp } = calc;
+        for (let i = 0; i < 10000; i++) {
+          const row = Math.floor(i / grid);
+          const col = i % grid;
+          if (i < tp) {
+            ctx.fillStyle = '#e11d48'; // TP: 진양성
+          } else if (i < tp + fn) {
+            ctx.fillStyle = '#f97316'; // FN: 위음성
+          } else if (i < tp + fn + fp) {
+            ctx.fillStyle = '#facc15'; // FP: 위양성
+          } else {
+            ctx.fillStyle = '#cbd5e1'; // TN: 진음성
+          }
+          ctx.fillRect(col * cell + pad, row * cell + pad, cell - pad * 2, cell - pad * 2);
+        }
+      }, [calc]);
+
+      const insight = useMemo(() => {
+        if (calc.ppv < 25) {
+          return `검사 정확도(민감도 ${sensitivity.toFixed(1)}%, 특이도 ${specificity.toFixed(1)}%)가 높더라도 유병률이 ${prevalence.toFixed(1)}%로 낮으면 양성 판정자 중 실제 환자는 ${calc.ppv.toFixed(1)}%(PPV)에 불과하고 나머지는 위양성(FP)입니다(기저율 오류).`;
+        } else if (calc.ppv >= 80) {
+          return `유병률(${prevalence.toFixed(1)}%)과 높은 특이도(${specificity.toFixed(1)}%) 덕분에 양성 판정 시 실제 질환일 확률(PPV)이 ${calc.ppv.toFixed(1)}%로 매우 신뢰할 수 있는 수준입니다.`;
+        }
+        return `10,000명 중 양성 판정(${(calc.tp + calc.fp).toLocaleString()}명) 가운데 진양성(TP)은 ${calc.tp.toLocaleString()}명, 위양성(FP)은 ${calc.fp.toLocaleString()}명으로 양성예측도(PPV)는 ${calc.ppv.toFixed(1)}%입니다.`;
+      }, [calc, prevalence, sensitivity, specificity]);
+
+      return (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          {/* 좌측 설정 패널 */}
+          <div className="lg:col-span-4 space-y-5">
+            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-5">
+              <div>
+                <h2 className="text-base font-bold text-slate-800">진단검사 파라미터 설정</h2>
+                <p className="text-xs text-slate-500 mt-0.5">사전확률(유병률)과 검사 정확도에 따른 사후확률 변화</p>
+              </div>
+
+              {/* 프리셋 버튼 */}
+              <div className="space-y-1.5">
+                <span className="block text-xs font-semibold text-slate-700">실전 시나리오 프리셋</span>
+                <div className="space-y-1.5">
+                  <button
+                    onClick={() => { setPrevalence(0.5); setSensitivity(95.0); setSpecificity(95.0); }}
+                    className="w-full text-left px-3 py-2 rounded-lg border border-slate-200 hover:border-blue-400 hover:bg-blue-50/50 text-xs font-medium text-slate-700 transition cursor-pointer"
+                  >
+                    🩺 희귀질환 암 검진 <span className="text-slate-400">(유병률 0.5%, 민감도 95%, 특이도 95%)</span>
+                  </button>
+                  <button
+                    onClick={() => { setPrevalence(15.0); setSensitivity(85.0); setSpecificity(96.0); }}
+                    className="w-full text-left px-3 py-2 rounded-lg border border-slate-200 hover:border-blue-400 hover:bg-blue-50/50 text-xs font-medium text-slate-700 transition cursor-pointer"
+                  >
+                    🤧 일반 감기 신속키트 <span className="text-slate-400">(유병률 15%, 민감도 85%, 특이도 96%)</span>
+                  </button>
+                  <button
+                    onClick={() => { setPrevalence(1.0); setSensitivity(98.0); setSpecificity(99.5); }}
+                    className="w-full text-left px-3 py-2 rounded-lg border border-slate-200 hover:border-blue-400 hover:bg-blue-50/50 text-xs font-medium text-slate-700 transition cursor-pointer"
+                  >
+                    🔬 정밀 2차 확진검사 <span className="text-slate-400">(유병률 1%, 민감도 98%, 특이도 99.5%)</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* 유병률 */}
+              <div className="space-y-1.5">
+                <div className="flex justify-between items-center">
+                  <label className="text-xs font-semibold text-slate-700">유병률 P(D)</label>
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="number"
+                      min={0.1}
+                      max={50.0}
+                      step={0.1}
+                      value={prevalence}
+                      onChange={(e) => setPrevalence(Math.min(50, Math.max(0.1, Number(e.target.value) || 0.1)))}
+                      className="w-16 text-right text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded px-1.5 py-1"
+                    />
+                    <span className="text-xs text-slate-500">%</span>
+                  </div>
+                </div>
+                <input
+                  type="range"
+                  min={0.1}
+                  max={50.0}
+                  step={0.1}
+                  value={prevalence}
+                  onChange={(e) => setPrevalence(Number(e.target.value))}
+                  className="w-full cursor-pointer"
+                />
+              </div>
+
+              {/* 민감도 */}
+              <div className="space-y-1.5">
+                <div className="flex justify-between items-center">
+                  <label className="text-xs font-semibold text-slate-700">민감도 P(+|D) <span className="font-normal text-slate-400">(환자 양성률)</span></label>
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="number"
+                      min={50.0}
+                      max={99.9}
+                      step={0.1}
+                      value={sensitivity}
+                      onChange={(e) => setSensitivity(Math.min(99.9, Math.max(50, Number(e.target.value) || 50)))}
+                      className="w-16 text-right text-xs font-bold text-blue-700 bg-blue-50 border border-blue-200 rounded px-1.5 py-1"
+                    />
+                    <span className="text-xs text-slate-500">%</span>
+                  </div>
+                </div>
+                <input
+                  type="range"
+                  min={50.0}
+                  max={99.9}
+                  step={0.1}
+                  value={sensitivity}
+                  onChange={(e) => setSensitivity(Number(e.target.value))}
+                  className="w-full cursor-pointer"
+                />
+              </div>
+
+              {/* 특이도 */}
+              <div className="space-y-1.5">
+                <div className="flex justify-between items-center">
+                  <label className="text-xs font-semibold text-slate-700">특이도 P(-|¬D) <span className="font-normal text-slate-400">(정상인 음성률)</span></label>
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="number"
+                      min={50.0}
+                      max={99.9}
+                      step={0.1}
+                      value={specificity}
+                      onChange={(e) => setSpecificity(Math.min(99.9, Math.max(50, Number(e.target.value) || 50)))}
+                      className="w-16 text-right text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded px-1.5 py-1"
+                    />
+                    <span className="text-xs text-slate-500">%</span>
+                  </div>
+                </div>
+                <input
+                  type="range"
+                  min={50.0}
+                  max={99.9}
+                  step={0.1}
+                  value={specificity}
+                  onChange={(e) => setSpecificity(Number(e.target.value))}
+                  className="w-full cursor-pointer"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* 우측 시각화 및 통계 카드 */}
+          <div className="lg:col-span-8 space-y-5">
+            {/* 핵심 예측도 카드 */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div className="bg-white rounded-xl border-2 border-blue-500/30 p-4 shadow-sm">
+                <div className="text-xs font-semibold text-blue-700">양성예측도 (PPV)</div>
+                <div className="text-[11px] text-slate-400">P(D|+) = TP / (TP + FP)</div>
+                <div className="mt-2 text-3xl font-extrabold text-blue-600">{calc.ppv.toFixed(1)}%</div>
+              </div>
+
+              <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+                <div className="text-xs font-semibold text-emerald-700">음성예측도 (NPV)</div>
+                <div className="text-[11px] text-slate-400">P(¬D|-) = TN / (TN + FN)</div>
+                <div className="mt-2 text-3xl font-extrabold text-emerald-600">{calc.npv.toFixed(2)}%</div>
+              </div>
+
+              <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+                <div className="text-xs font-semibold text-amber-700">위양성률 (FPR)</div>
+                <div className="text-[11px] text-slate-400">P(+|¬D) = 1 - 특이도</div>
+                <div className="mt-2 text-3xl font-extrabold text-amber-600">{calc.fpr.toFixed(1)}%</div>
+              </div>
+            </div>
+
+            {/* 100x100 아이콘 어레이 + 2x2 분할표 */}
+            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-6 items-center">
+                {/* 100x100 아이콘 그리드 */}
+                <div className="md:col-span-6 flex flex-col items-center">
+                  <div className="w-full flex justify-between items-center mb-2">
+                    <span className="text-xs font-bold text-slate-800">가상 인구 10,000명 아이콘 어레이</span>
+                    <span className="text-[11px] text-slate-400">1칸 = 1명 (100×100)</span>
+                  </div>
+                  <div className="p-2 bg-slate-50 rounded-lg border border-slate-200">
+                    <canvas ref={canvasRef} style={{ width: '100%', maxWidth: '320px', height: 'auto', display: 'block' }} />
+                  </div>
+                  <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 mt-3 text-xs w-full max-w-[320px]">
+                    <div className="flex items-center gap-1.5">
+                      <span className="w-3 h-3 rounded-xs bg-rose-600 inline-block"></span>
+                      <span className="text-slate-700">진양성(TP): <strong>{calc.tp.toLocaleString()}</strong></span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="w-3 h-3 rounded-xs bg-orange-500 inline-block"></span>
+                      <span className="text-slate-700">위음성(FN): <strong>{calc.fn.toLocaleString()}</strong></span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="w-3 h-3 rounded-xs bg-yellow-400 inline-block"></span>
+                      <span className="text-slate-700">위양성(FP): <strong>{calc.fp.toLocaleString()}</strong></span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="w-3 h-3 rounded-xs bg-slate-300 inline-block"></span>
+                      <span className="text-slate-700">진음성(TN): <strong>{calc.tn.toLocaleString()}</strong></span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* 2x2 분할표 */}
+                <div className="md:col-span-6 space-y-3">
+                  <h3 className="text-xs font-bold text-slate-800">2×2 혼동행렬 (가상 인구 10,000명 기준)</h3>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs border-collapse border border-slate-200 rounded-lg overflow-hidden">
+                      <thead>
+                        <tr className="bg-slate-100 text-slate-700">
+                          <th className="p-2.5 border border-slate-200 text-left">구분</th>
+                          <th className="p-2.5 border border-slate-200 text-right">실제 질환 (D)</th>
+                          <th className="p-2.5 border border-slate-200 text-right">실제 정상 (¬D)</th>
+                          <th className="p-2.5 border border-slate-200 text-right">합계</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr>
+                          <td className="p-2.5 border border-slate-200 font-semibold text-slate-700 bg-slate-50">검사 양성 (+)</td>
+                          <td className="p-2.5 border border-slate-200 text-right bg-rose-50/70">
+                            <span className="block font-bold text-rose-700">{calc.tp.toLocaleString()}명</span>
+                            <span className="text-[10px] text-rose-500">진양성 (TP)</span>
+                          </td>
+                          <td className="p-2.5 border border-slate-200 text-right bg-yellow-50/80">
+                            <span className="block font-bold text-amber-700">{calc.fp.toLocaleString()}명</span>
+                            <span className="text-[10px] text-amber-600">위양성 (FP)</span>
+                          </td>
+                          <td className="p-2.5 border border-slate-200 text-right font-bold text-slate-800">
+                            {(calc.tp + calc.fp).toLocaleString()}명
+                          </td>
+                        </tr>
+                        <tr>
+                          <td className="p-2.5 border border-slate-200 font-semibold text-slate-700 bg-slate-50">검사 음성 (-)</td>
+                          <td className="p-2.5 border border-slate-200 text-right bg-orange-50/60">
+                            <span className="block font-bold text-orange-700">{calc.fn.toLocaleString()}명</span>
+                            <span className="text-[10px] text-orange-500">위음성 (FN)</span>
+                          </td>
+                          <td className="p-2.5 border border-slate-200 text-right bg-slate-50/60">
+                            <span className="block font-bold text-slate-700">{calc.tn.toLocaleString()}명</span>
+                            <span className="text-[10px] text-slate-500">진음성 (TN)</span>
+                          </td>
+                          <td className="p-2.5 border border-slate-200 text-right font-bold text-slate-800">
+                            {(calc.fn + calc.tn).toLocaleString()}명
+                          </td>
+                        </tr>
+                        <tr className="bg-slate-100/70 font-semibold text-slate-700">
+                          <td className="p-2.5 border border-slate-200">합계</td>
+                          <td className="p-2.5 border border-slate-200 text-right">{(calc.tp + calc.fn).toLocaleString()}명</td>
+                          <td className="p-2.5 border border-slate-200 text-right">{(calc.fp + calc.tn).toLocaleString()}명</td>
+                          <td className="p-2.5 border border-slate-200 text-right">10,000명</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* 양성 판정 내 비율 막대 */}
+                  <div className="pt-1 space-y-1">
+                    <div className="flex justify-between text-[11px] font-medium text-slate-600">
+                      <span>양성 판정자 중 실제 환자(TP) 비율</span>
+                      <span>{calc.ppv.toFixed(1)}% vs 위양성 {(100 - calc.ppv).toFixed(1)}%</span>
+                    </div>
+                    <div className="w-full h-3 bg-yellow-300 rounded-full overflow-hidden flex">
+                      <div
+                        className="bg-rose-600 h-full transition-all duration-200"
+                        style={{ width: `${Math.min(100, Math.max(0, calc.ppv))}%` }}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* 한 줄 통계 인사이트 */}
+            <div className="bg-blue-50/80 border border-blue-200 rounded-xl px-4 py-3 flex items-start gap-3">
+              <span className="text-xs font-bold uppercase tracking-wider bg-blue-600 text-white px-2 py-0.5 rounded mt-0.5 shrink-0">
+                인사이트
+              </span>
+              <p className="text-xs sm:text-sm text-blue-950 leading-relaxed font-medium">{insight}</p>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    // ============================================================================
+    // 모듈 3: 가설검정, p-값 & 검정력(Power) 체험기
+    // ============================================================================
+    function ModulePower() {
+      const [effectSize, setEffectSize] = useState(0.5); // Cohen's d: 0.0 ~ 2.0
+      const [n, setN] = useState(30); // 5 ~ 200
+      const [alpha, setAlpha] = useState(0.05); // 0.01, 0.05, 0.10
+      const [tail, setTail] = useState('one'); // 'one' (우측 단측) | 'two' (양측)
+
+      const metrics = useMemo(() => {
+        const se = 1 / Math.sqrt(Math.max(1, n));
+        let zCritUpper, zCritLower, critXUpper, critXLower;
+        let beta, power;
+
+        if (tail === 'one') {
+          zCritUpper = normalInv(1 - alpha);
+          zCritLower = -Infinity;
+          critXUpper = zCritUpper * se;
+          critXLower = -Infinity;
+
+          // H1 ~ N(effectSize, se^2)
+          beta = normalCDF(critXUpper, effectSize, se);
+          power = 1 - beta;
+        } else {
+          zCritUpper = normalInv(1 - alpha / 2);
+          zCritLower = -zCritUpper;
+          critXUpper = zCritUpper * se;
+          critXLower = zCritLower * se;
+
+          // H1 아래에서 [critXLower, critXUpper] 구간이 제2종 오류 β
+          beta = normalCDF(critXUpper, effectSize, se) - normalCDF(critXLower, effectSize, se);
+          power = 1 - beta;
+        }
+
+        return {
+          se,
+          zCritUpper: safeNum(zCritUpper),
+          zCritLower: safeNum(zCritLower),
+          critXUpper: safeNum(critXUpper),
+          critXLower: safeNum(critXLower),
+          alpha: safeNum(alpha),
+          beta: Math.min(1, Math.max(0, safeNum(beta))),
+          power: Math.min(1, Math.max(0, safeNum(power))),
+        };
+      }, [effectSize, n, alpha, tail]);
+
+      // 시각화 SVG 좌표 계산
+      const chart = useMemo(() => {
+        const W = 720, H = 310;
+        const pad = { top: 26, right: 24, bottom: 38, left: 44 };
+        const innerW = W - pad.left - pad.right;
+        const innerH = H - pad.top - pad.bottom;
+
+        const se = metrics.se;
+        const minX = Math.min(-4 * se, -0.8);
+        const maxX = Math.max(effectSize + 4 * se, 4 * se, 1.2);
+        const steps = 320;
+
+        const h0Pts = [];
+        const h1Pts = [];
+        let maxY = 0;
+
+        for (let i = 0; i <= steps; i++) {
+          const x = minX + ((maxX - minX) * i) / steps;
+          const y0 = normalPDF(x, 0, se);
+          const y1 = normalPDF(x, effectSize, se);
+          if (y0 > maxY) maxY = y0;
+          if (y1 > maxY) maxY = y1;
+          h0Pts.push({ x, y: y0 });
+          h1Pts.push({ x, y: y1 });
+        }
+
+        maxY = maxY > 0 ? maxY * 1.15 : 1;
+        const scaleX = (x) => pad.left + ((x - minX) / (maxX - minX)) * innerW;
+        const scaleY = (y) => pad.top + innerH - (y / maxY) * innerH;
+        const baseY = pad.top + innerH;
+
+        const buildLine = (pts) =>
+          pts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${scaleX(p.x).toFixed(1)} ${scaleY(p.y).toFixed(1)}`).join(' ');
+
+        const buildArea = (mean, sd, xStart, xEnd) => {
+          const start = Math.max(minX, xStart);
+          const end = Math.min(maxX, xEnd);
+          if (end <= start) return '';
+          const subSteps = 100;
+          let d = `M ${scaleX(start).toFixed(1)} ${baseY.toFixed(1)}`;
+          for (let i = 0; i <= subSteps; i++) {
+            const x = start + ((end - start) * i) / subSteps;
+            const y = normalPDF(x, mean, sd);
+            d += ` L ${scaleX(x).toFixed(1)} ${scaleY(y).toFixed(1)}`;
+          }
+          d += ` L ${scaleX(end).toFixed(1)} ${baseY.toFixed(1)} Z`;
+          return d;
+        };
+
+        // 영역 Path 생성
+        // 1. 제1종 오류(α): H0 아래 기각역
+        const alphaUpperArea = buildArea(0, se, metrics.critXUpper, maxX);
+        const alphaLowerArea = tail === 'two' ? buildArea(0, se, minX, metrics.critXLower) : '';
+
+        // 2. 제2종 오류(β): H1 아래 채택역
+        const betaArea =
+          tail === 'one'
+            ? buildArea(effectSize, se, minX, metrics.critXUpper)
+            : buildArea(effectSize, se, metrics.critXLower, metrics.critXUpper);
+
+        // 3. 검정력(1 - β): H1 아래 기각역
+        const powerUpperArea = buildArea(effectSize, se, metrics.critXUpper, maxX);
+        const powerLowerArea = tail === 'two' ? buildArea(effectSize, se, minX, metrics.critXLower) : '';
+
+        // X축 눈금
+        const ticks = [];
+        const rawStep = (maxX - minX) / 6;
+        const step = Number(rawStep.toFixed(2)) || 0.2;
+        const firstTick = Math.ceil(minX / step) * step;
+        for (let t = firstTick; t <= maxX; t += step) {
+          ticks.push(Number(t.toFixed(2)));
+        }
+
+        return {
+          W, H, pad, minX, maxX, scaleX, scaleY, baseY,
+          h0Line: buildLine(h0Pts),
+          h1Line: buildLine(h1Pts),
+          alphaUpperArea,
+          alphaLowerArea,
+          betaArea,
+          powerUpperArea,
+          powerLowerArea,
+          ticks,
+        };
+      }, [metrics, effectSize, tail]);
+
+      const insight = useMemo(() => {
+        const powerPct = (metrics.power * 100).toFixed(1);
+        if (effectSize === 0) {
+          return `효과크기 d = 0이므로 귀무가설(H₀)과 대립가설(H₁) 분포가 완전히 겹칩니다. 이때 기각역에 들어갈 확률(검정력)은 유의수준 α(${(alpha * 100).toFixed(0)}%)와 같습니다.`;
+        }
+        if (metrics.power >= 0.8) {
+          return `효과크기 d = ${effectSize.toFixed(2)}와 표본 크기 n = ${n} 조합에서 검정력이 ${powerPct}%로 통상 권장 기준(80%)을 충족합니다.`;
+        }
+        return `현재 검정력이 ${powerPct}%(제2종 오류 β = ${(metrics.beta * 100).toFixed(1)}%)로 80% 미만입니다. 실제 효과가 존재해도 놓칠 위험이 크므로 표본 크기(n)를 늘리거나 효과크기를 재점검해야 합니다.`;
+      }, [metrics, effectSize, n, alpha]);
+
+      return (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          {/* 좌측 컨트롤 패널 */}
+          <div className="lg:col-span-4 space-y-5">
+            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-5">
+              <div>
+                <h2 className="text-base font-bold text-slate-800">가설검정 파라미터 설정</h2>
+                <p className="text-xs text-slate-500 mt-0.5">효과크기, 표본 크기, 유의수준에 따른 오류와 검정력 균형</p>
+              </div>
+
+              {/* 효과크기 Cohen's d */}
+              <div className="space-y-1.5">
+                <div className="flex justify-between items-center">
+                  <label className="text-xs font-semibold text-slate-700">1. 대립가설 효과크기 (Cohen's d)</label>
+                  <span className="text-xs font-bold text-blue-700 bg-blue-50 border border-blue-200 rounded px-2 py-0.5">
+                    d = {effectSize.toFixed(2)}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.0}
+                  max={2.0}
+                  step={0.05}
+                  value={effectSize}
+                  onChange={(e) => setEffectSize(Number(e.target.value))}
+                  className="w-full cursor-pointer"
+                />
+                <div className="flex justify-between text-[11px] text-slate-400">
+                  <span>0.0 (차이 없음)</span>
+                  <span>0.5 (중간)</span>
+                  <span>0.8+ (큰 효과)</span>
+                </div>
+              </div>
+
+              {/* 표본 크기 n */}
+              <div className="space-y-1.5">
+                <div className="flex justify-between items-center">
+                  <label className="text-xs font-semibold text-slate-700">2. 표본 크기 (n)</label>
+                  <input
+                    type="number"
+                    min={5}
+                    max={200}
+                    value={n}
+                    onChange={(e) => setN(Math.min(200, Math.max(5, Number(e.target.value) || 5)))}
+                    className="w-16 text-right text-xs font-bold text-slate-800 bg-slate-100 border border-slate-200 rounded px-2 py-1"
+                  />
+                </div>
+                <input
+                  type="range"
+                  min={5}
+                  max={200}
+                  value={n}
+                  onChange={(e) => setN(Number(e.target.value))}
+                  className="w-full cursor-pointer"
+                />
+              </div>
+
+              {/* 유의수준 α */}
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-slate-700">3. 유의수준 (α)</label>
+                <div className="grid grid-cols-3 gap-2">
+                  {[0.01, 0.05, 0.10].map((val) => (
+                    <button
+                      key={val}
+                      onClick={() => setAlpha(val)}
+                      className={`py-2 rounded-lg text-xs font-semibold border transition cursor-pointer ${
+                        alpha === val
+                          ? 'bg-rose-50 border-rose-500 text-rose-700'
+                          : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                      }`}
+                    >
+                      α = {val.toFixed(2)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* 검정 방향 */}
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-slate-700">4. 검정 방향</label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    onClick={() => setTail('one')}
+                    className={`py-2 px-3 rounded-lg text-xs font-semibold border transition cursor-pointer ${
+                      tail === 'one'
+                        ? 'bg-slate-800 border-slate-800 text-white'
+                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    단측검정 (우측)
+                  </button>
+                  <button
+                    onClick={() => setTail('two')}
+                    className={`py-2 px-3 rounded-lg text-xs font-semibold border transition cursor-pointer ${
+                      tail === 'two'
+                        ? 'bg-slate-800 border-slate-800 text-white'
+                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    양측검정 (양방향)
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* 우측 시각화 및 통계 카드 */}
+          <div className="lg:col-span-8 space-y-5">
+            {/* 수치 요약 카드 4종 */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
+              <div className="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+                <div className="text-[11px] font-medium text-slate-500">임계값 (z_crit)</div>
+                <div className="mt-1.5 text-xl font-bold text-slate-800">
+                  {tail === 'two' ? `±${metrics.zCritUpper.toFixed(2)}` : `+${metrics.zCritUpper.toFixed(2)}`}
+                </div>
+                <div className="text-[10px] text-slate-400 mt-0.5">표본평균 기준 {metrics.critXUpper.toFixed(2)}</div>
+              </div>
+
+              <div className="bg-white rounded-xl border border-rose-200 p-3.5 shadow-sm">
+                <div className="text-[11px] font-semibold text-rose-600">제1종 오류율 (α)</div>
+                <div className="mt-1.5 text-xl font-bold text-rose-600">{(metrics.alpha * 100).toFixed(1)}%</div>
+                <div className="text-[10px] text-slate-400 mt-0.5">H₀ 참일 때 기각 확률</div>
+              </div>
+
+              <div className="bg-white rounded-xl border border-amber-200 p-3.5 shadow-sm">
+                <div className="text-[11px] font-semibold text-amber-600">제2종 오류율 (β)</div>
+                <div className="mt-1.5 text-xl font-bold text-amber-600">{(metrics.beta * 100).toFixed(1)}%</div>
+                <div className="text-[10px] text-slate-400 mt-0.5">H₁ 참일 때 미기각 확률</div>
+              </div>
+
+              <div className="bg-white rounded-xl border-2 border-blue-500/30 p-3.5 shadow-sm">
+                <div className="text-[11px] font-semibold text-blue-700">검정력 (Power, 1-β)</div>
+                <div className="mt-1.5 text-xl font-extrabold text-blue-600">{(metrics.power * 100).toFixed(1)}%</div>
+                <div className="text-[10px] text-slate-400 mt-0.5">실제 효과 탐지 확률</div>
+              </div>
+            </div>
+
+            {/* 종형 곡선 SVG 차트 */}
+            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+              <div className="flex flex-wrap justify-between items-center gap-2 mb-3">
+                <h3 className="text-sm font-bold text-slate-800">
+                  귀무가설 N(0, 1/n) vs 대립가설 N(d, 1/n) 분포 비교
+                </h3>
+                <div className="flex flex-wrap gap-3 text-[11px] font-medium">
+                  <span className="flex items-center gap-1.5">
+                    <span className="w-3 h-3 rounded-xs bg-rose-500/45 border border-rose-600 inline-block"></span>
+                    제1종 오류 (α)
+                  </span>
+                  <span className="flex items-center gap-1.5">
+                    <span className="w-3 h-3 rounded-xs bg-amber-400/40 border border-amber-500 inline-block"></span>
+                    제2종 오류 (β)
+                  </span>
+                  <span className="flex items-center gap-1.5">
+                    <span className="w-3 h-3 rounded-xs bg-blue-500/35 border border-blue-600 inline-block"></span>
+                    검정력 (1 - β)
+                  </span>
+                </div>
+              </div>
+
+              <svg viewBox={`0 0 ${chart.W} ${chart.H}`} className="w-full h-auto overflow-visible">
+                {/* 영역 색칠: 검정력 -> 제2종 오류 -> 제1종 오류 순으로 겹침 가독성 확보 */}
+                {chart.powerUpperArea && <path d={chart.powerUpperArea} fill="rgba(37, 99, 235, 0.28)" />}
+                {chart.powerLowerArea && <path d={chart.powerLowerArea} fill="rgba(37, 99, 235, 0.28)" />}
+                {chart.betaArea && <path d={chart.betaArea} fill="rgba(245, 158, 11, 0.32)" />}
+                {chart.alphaUpperArea && <path d={chart.alphaUpperArea} fill="rgba(225, 29, 72, 0.45)" />}
+                {chart.alphaLowerArea && <path d={chart.alphaLowerArea} fill="rgba(225, 29, 72, 0.45)" />}
+
+                {/* H0 및 H1 분포 곡선 */}
+                <path d={chart.h0Line} fill="none" stroke="#334155" strokeWidth="2.2" />
+                <path d={chart.h1Line} fill="none" stroke="#2563eb" strokeWidth="2.2" />
+
+                {/* 임계값 수직선 */}
+                <line
+                  x1={chart.scaleX(metrics.critXUpper)}
+                  x2={chart.scaleX(metrics.critXUpper)}
+                  y1={chart.pad.top - 4}
+                  y2={chart.baseY}
+                  stroke="#dc2626"
+                  strokeWidth="1.8"
+                  strokeDasharray="5 3"
+                />
+                <text
+                  x={chart.scaleX(metrics.critXUpper) + 5}
+                  y={chart.pad.top + 8}
+                  className="text-[11px] font-bold fill-red-600"
+                >
+                  임계값 ({metrics.critXUpper.toFixed(2)})
+                </text>
+
+                {tail === 'two' && (
+                  <>
+                    <line
+                      x1={chart.scaleX(metrics.critXLower)}
+                      x2={chart.scaleX(metrics.critXLower)}
+                      y1={chart.pad.top - 4}
+                      y2={chart.baseY}
+                      stroke="#dc2626"
+                      strokeWidth="1.8"
+                      strokeDasharray="5 3"
+                    />
+                    <text
+                      x={chart.scaleX(metrics.critXLower) - 5}
+                      y={chart.pad.top + 8}
+                      textAnchor="end"
+                      className="text-[11px] font-bold fill-red-600"
+                    >
+                      ({metrics.critXLower.toFixed(2)})
+                    </text>
+                  </>
+                )}
+
+                {/* H0 / H1 중심 라벨 */}
+                <text
+                  x={chart.scaleX(0)}
+                  y={chart.pad.top - 8}
+                  textAnchor="middle"
+                  className="text-[11px] font-bold fill-slate-700"
+                >
+                  H₀ (μ₀=0)
+                </text>
+                {effectSize > 0.05 && (
+                  <text
+                    x={chart.scaleX(effectSize)}
+                    y={chart.pad.top - 8}
+                    textAnchor="middle"
+                    className="text-[11px] font-bold fill-blue-700"
+                  >
+                    H₁ (d={effectSize.toFixed(2)})
+                  </text>
+                )}
+
+                {/* 기준선 및 X축 눈금 */}
+                <line
+                  x1={chart.pad.left}
+                  x2={chart.W - chart.pad.right}
+                  y1={chart.baseY}
+                  y2={chart.baseY}
+                  stroke="#94a3b8"
+                  strokeWidth="1"
+                />
+                {chart.ticks.map((t, idx) => (
+                  <g key={idx}>
+                    <line
+                      x1={chart.scaleX(t)}
+                      x2={chart.scaleX(t)}
+                      y1={chart.baseY}
+                      y2={chart.baseY + 4}
+                      stroke="#94a3b8"
+                    />
+                    <text
+                      x={chart.scaleX(t)}
+                      y={chart.baseY + 17}
+                      textAnchor="middle"
+                      className="text-[10px] fill-slate-500"
+                    >
+                      {t.toFixed(2)}
+                    </text>
+                  </g>
+                ))}
+              </svg>
+            </div>
+
+            {/* 한 줄 통계 인사이트 */}
+            <div className="bg-blue-50/80 border border-blue-200 rounded-xl px-4 py-3 flex items-start gap-3">
+              <span className="text-xs font-bold uppercase tracking-wider bg-blue-600 text-white px-2 py-0.5 rounded mt-0.5 shrink-0">
+                인사이트
+              </span>
+              <p className="text-xs sm:text-sm text-blue-950 leading-relaxed font-medium">{insight}</p>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    // ============================================================================
+    // 모듈 4: 단순선형회귀 이상치·영향력 탐색기
+    // ============================================================================
+    const REG_PRESETS = {
+      positive: [
+        { id: 1, x: 12, y: 18 }, { id: 2, x: 18, y: 24 }, { id: 3, x: 24, y: 29 },
+        { id: 4, x: 31, y: 34 }, { id: 5, x: 38, y: 43 }, { id: 6, x: 45, y: 47 },
+        { id: 7, x: 52, y: 56 }, { id: 8, x: 59, y: 61 }, { id: 9, x: 66, y: 69 },
+        { id: 10, x: 74, y: 76 }, { id: 11, x: 82, y: 83 }
+      ],
+      outlier: [
+        { id: 1, x: 15, y: 20 }, { id: 2, x: 22, y: 26 }, { id: 3, x: 29, y: 33 },
+        { id: 4, x: 36, y: 39 }, { id: 5, x: 43, y: 45 }, { id: 6, x: 50, y: 52 },
+        { id: 7, x: 57, y: 58 }, { id: 8, x: 64, y: 65 }, { id: 9, x: 71, y: 72 },
+        { id: 10, x: 78, y: 79 },
+        { id: 11, x: 48, y: 94 } // 중앙 X에서 Y만 크게 튄 이상치
+      ],
+      leverage: [
+        { id: 1, x: 12, y: 18 }, { id: 2, x: 16, y: 21 }, { id: 3, x: 20, y: 26 },
+        { id: 4, x: 24, y: 29 }, { id: 5, x: 28, y: 34 }, { id: 6, x: 32, y: 37 },
+        { id: 7, x: 36, y: 42 }, { id: 8, x: 40, y: 45 },
+        { id: 9, x: 92, y: 94 } // 기존 추세선 위에 있는 고레버리지 포인트
+      ],
+      influential: [
+        { id: 1, x: 12, y: 20 }, { id: 2, x: 16, y: 24 }, { id: 3, x: 20, y: 27 },
+        { id: 4, x: 24, y: 32 }, { id: 5, x: 28, y: 35 }, { id: 6, x: 32, y: 40 },
+        { id: 7, x: 36, y: 43 }, { id: 8, x: 40, y: 48 },
+        { id: 9, x: 92, y: 14 } // X도 멀고 Y도 추세를 벗어난 강한 영향점
+      ]
+    };
+
+    function computeOLS(pts) {
+      const n = pts.length;
+      if (n < 2) {
+        return { valid: false, n, b0: 0, b1: 0, r: 0, r2: 0, rse: 0, diagnostics: [] };
+      }
+      let sumX = 0, sumY = 0;
+      for (const p of pts) {
+        sumX += p.x;
+        sumY += p.y;
+      }
+      const meanX = sumX / n;
+      const meanY = sumY / n;
+
+      let sxx = 0, syy = 0, sxy = 0;
+      for (const p of pts) {
+        const dx = p.x - meanX;
+        const dy = p.y - meanY;
+        sxx += dx * dx;
+        syy += dy * dy;
+        sxy += dx * dy;
+      }
+
+      if (sxx < 1e-9) {
+        return { valid: false, n, b0: meanY, b1: 0, r: 0, r2: 0, rse: 0, diagnostics: [] };
+      }
+
+      const b1 = sxy / sxx;
+      const b0 = meanY - b1 * meanX;
+      const r = syy > 1e-9 ? sxy / Math.sqrt(sxx * syy) : 0;
+      const r2 = r * r;
+
+      let sse = 0;
+      const residuals = pts.map((p) => {
+        const yHat = b0 + b1 * p.x;
+        const e = p.y - yHat;
+        sse += e * e;
+        return e;
+      });
+
+      const mse = n > 2 ? sse / (n - 2) : 0;
+      const rse = Math.sqrt(mse);
+
+      const diagnostics = pts.map((p, idx) => {
+        const dx = p.x - meanX;
+        const hii = 1 / n + (dx * dx) / sxx;
+        const e = residuals[idx];
+        const denom = 2 * mse * Math.pow(Math.max(1e-4, 1 - hii), 2);
+        const cooksD = mse > 1e-9 ? ((e * e) / denom) * hii : 0;
+        return {
+          id: p.id,
+          hii: safeNum(hii),
+          cooksD: safeNum(cooksD),
+        };
+      });
+
+      return {
+        valid: true,
+        n,
+        b0: safeNum(b0),
+        b1: safeNum(b1),
+        r: safeNum(r),
+        r2: safeNum(r2),
+        rse: safeNum(rse),
+        diagnostics,
+      };
+    }
+
+    function ModuleRegression() {
+      const [points, setPoints] = useState(() => REG_PRESETS.influential);
+      const [selectedId, setSelectedId] = useState(9);
+      const [draggingId, setDraggingId] = useState(null);
+      const [deleteMode, setDeleteMode] = useState(false);
+      const nextIdRef = useRef(100);
+      const svgRef = useRef(null);
+
+      const W = 680, H = 420;
+      const pad = { top: 24, right: 28, bottom: 38, left: 46 };
+      const innerW = W - pad.left - pad.right;
+      const innerH = H - pad.top - pad.bottom;
+
+      const scaleX = (x) => pad.left + (x / 100) * innerW;
+      const scaleY = (y) => pad.top + innerH - (y / 100) * innerH;
+      const invX = (px) => Math.min(100, Math.max(0, ((px - pad.left) / innerW) * 100));
+      const invY = (py) => Math.min(100, Math.max(0, (1 - (py - pad.top) / innerH) * 100));
+
+      const applyPreset = (key) => {
+        const cloned = REG_PRESETS[key].map((p) => ({ ...p }));
+        setPoints(cloned);
+        setSelectedId(cloned[cloned.length - 1]?.id ?? null);
+        setDeleteMode(false);
+      };
+
+      const fullOLS = useMemo(() => computeOLS(points), [points]);
+
+      // 선택(최근 조작)된 점을 제외한 회귀직선 계산
+      const activeId = useMemo(() => {
+        if (points.some((p) => p.id === selectedId)) return selectedId;
+        return points.length > 0 ? points[points.length - 1].id : null;
+      }, [points, selectedId]);
+
+      const withoutOLS = useMemo(() => {
+        if (activeId === null) return { valid: false };
+        const filtered = points.filter((p) => p.id !== activeId);
+        return computeOLS(filtered);
+      }, [points, activeId]);
+
+      const activeDiag = useMemo(() => {
+        if (!fullOLS.valid || activeId === null) return { hii: 0, cooksD: 0 };
+        return fullOLS.diagnostics.find((d) => d.id === activeId) || { hii: 0, cooksD: 0 };
+      }, [fullOLS, activeId]);
+
+      const getSvgCoords = (e) => {
+        const svg = svgRef.current;
+        if (!svg) return { x: 50, y: 50 };
+        const rect = svg.getBoundingClientRect();
+        const px = ((e.clientX - rect.left) / rect.width) * W;
+        const py = ((e.clientY - rect.top) / rect.height) * H;
+        return { x: Number(invX(px).toFixed(1)), y: Number(invY(py).toFixed(1)) };
+      };
+
+      const handleCanvasClick = (e) => {
+        if (draggingId !== null || deleteMode) return;
+        const { x, y } = getSvgCoords(e);
+        const newId = nextIdRef.current++;
+        setPoints((prev) => [...prev, { id: newId, x, y }]);
+        setSelectedId(newId);
+      };
+
+      const handlePointDown = (e, id) => {
+        e.stopPropagation();
+        if (deleteMode) {
+          setPoints((prev) => prev.filter((p) => p.id !== id));
+          return;
+        }
+        setSelectedId(id);
+        setDraggingId(id);
+      };
+
+      const handlePointContext = (e, id) => {
+        e.preventDefault();
+        e.stopPropagation();
+        setPoints((prev) => prev.filter((p) => p.id !== id));
+      };
+
+      const handlePointerMove = (e) => {
+        if (draggingId === null) return;
+        const { x, y } = getSvgCoords(e);
+        setPoints((prev) => prev.map((p) => (p.id === draggingId ? { ...p, x, y } : p)));
+      };
+
+      const handlePointerUp = () => {
+        if (draggingId !== null) setDraggingId(null);
+      };
+
+      const insight = useMemo(() => {
+        if (!fullOLS.valid) {
+          return '회귀직선을 계산하려면 최소 2개 이상의 서로 다른 X좌표를 가진 데이터 점이 필요합니다.';
+        }
+        const slopeDiff = withoutOLS.valid ? Math.abs(fullOLS.b1 - withoutOLS.b1) : 0;
+        if (activeDiag.cooksD > 0.5) {
+          return `선택된 점의 Cook's Distance가 ${activeDiag.cooksD.toFixed(2)}로 매우 높습니다. 이 점 하나로 인해 회귀직선 기울기가 ${withoutOLS.b1.toFixed(2)}에서 ${fullOLS.b1.toFixed(2)}로 크게 끌려온 강한 영향점(Influential Point)입니다.`;
+        } else if (activeDiag.hii > (2 * 2) / Math.max(1, points.length) && slopeDiff < 0.12) {
+          return `선택된 점은 레버리지(hᵢᵢ = ${activeDiag.hii.toFixed(2)})가 높아 X축 극단에 위치하지만, 기존 추세선 부근에 있어 기울기 변화(${slopeDiff.toFixed(2)})가 작은 고레버리지 점입니다.`;
+        } else if (activeDiag.cooksD > 0.15) {
+          return `선택된 점이 회귀직선을 어느 정도 당기고 있습니다(Cook's D = ${activeDiag.cooksD.toFixed(2)}). 점을 위아래나 좌우로 드래그하며 점선(제외 시 직선)과의 차이를 확인해보세요.`;
+        }
+        return `데이터가 전반적으로 안정적인 선형 추세(R² = ${(fullOLS.r2 * 100).toFixed(1)}%)를 보이며, 선택된 점의 영향력(Cook's D = ${activeDiag.cooksD.toFixed(2)})도 작습니다.`;
+      }, [fullOLS, withoutOLS, activeDiag, points.length]);
+
+      return (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          {/* 좌측 컨트롤 패널 */}
+          <div className="lg:col-span-4 space-y-5">
+            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm space-y-5">
+              <div>
+                <h2 className="text-base font-bold text-slate-800">데이터 프리셋 및 조작 도구</h2>
+                <p className="text-xs text-slate-500 mt-0.5">이상치·레버리지·영향점이 회귀직선에 미치는 영향 실험</p>
+              </div>
+
+              {/* 프리셋 버튼 */}
+              <div className="space-y-1.5">
+                <span className="block text-xs font-semibold text-slate-700">1. 핵심 개념 프리셋</span>
+                <div className="grid grid-cols-1 gap-1.5">
+                  <button
+                    onClick={() => applyPreset('positive')}
+                    className="text-left px-3 py-2 rounded-lg border border-slate-200 hover:border-blue-400 hover:bg-blue-50/50 text-xs font-medium text-slate-700 transition cursor-pointer"
+                  >
+                    📈 양의 선형관계 (기본 안정 데이터)
+                  </button>
+                  <button
+                    onClick={() => applyPreset('outlier')}
+                    className="text-left px-3 py-2 rounded-lg border border-slate-200 hover:border-blue-400 hover:bg-blue-50/50 text-xs font-medium text-slate-700 transition cursor-pointer"
+                  >
+                    ⚡ 이상치 (Outlier — 중앙 X에서 Y만 튐)
+                  </button>
+                  <button
+                    onClick={() => applyPreset('leverage')}
+                    className="text-left px-3 py-2 rounded-lg border border-slate-200 hover:border-blue-400 hover:bg-blue-50/50 text-xs font-medium text-slate-700 transition cursor-pointer"
+                  >
+                    🎯 레버리지 포인트 (High Leverage — X만 튐)
+                  </button>
+                  <button
+                    onClick={() => applyPreset('influential')}
+                    className="text-left px-3 py-2 rounded-lg border border-slate-200 hover:border-blue-400 hover:bg-blue-50/50 text-xs font-medium text-slate-700 transition cursor-pointer"
+                  >
+                    🧲 영향점 (Influential Point — 기울기 왜곡)
+                  </button>
+                </div>
+              </div>
+
+              {/* 마우스 상호작용 모드 */}
+              <div className="space-y-2">
+                <span className="block text-xs font-semibold text-slate-700">2. 캔버스 상호작용 모드</span>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    onClick={() => setDeleteMode(false)}
+                    className={`py-2 px-3 rounded-lg text-xs font-semibold border transition cursor-pointer ${
+                      !deleteMode
+                        ? 'bg-blue-600 border-blue-600 text-white'
+                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    추가 / 드래그 모드
+                  </button>
+                  <button
+                    onClick={() => setDeleteMode(true)}
+                    className={`py-2 px-3 rounded-lg text-xs font-semibold border transition cursor-pointer ${
+                      deleteMode
+                        ? 'bg-rose-600 border-rose-600 text-white'
+                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    점 삭제 모드
+                  </button>
+                </div>
+                <div className="text-[11px] text-slate-500 bg-slate-50 p-2.5 rounded-lg border border-slate-100 space-y-1">
+                  <p>• <strong>빈 공간 클릭:</strong> 새 데이터 점 추가</p>
+                  <p>• <strong>기존 점 드래그:</strong> 실시간 좌표 이동 및 직선 변화</p>
+                  <p>• <strong>우클릭 (또는 삭제 모드 클릭):</strong> 해당 점 제거</p>
+                </div>
+              </div>
+
+              {/* 선택된 점 진단 지표 */}
+              <div className="bg-slate-50 rounded-lg border border-slate-200 p-3.5 space-y-2">
+                <div className="flex justify-between items-center">
+                  <span className="text-xs font-bold text-slate-700">선택된 점 진단 (빨간 테두리)</span>
+                  <span className="text-[11px] font-mono text-slate-500">
+                    {activeId !== null
+                      ? (() => {
+                          const pt = points.find((p) => p.id === activeId);
+                          return pt ? `(${pt.x.toFixed(1)}, ${pt.y.toFixed(1)})` : '-';
+                        })()
+                      : '-'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <div className="bg-white p-2 rounded border border-slate-200">
+                    <span className="text-[10px] text-slate-400 block">레버리지 (hᵢᵢ)</span>
+                    <span className="text-sm font-bold text-slate-800">{activeDiag.hii.toFixed(3)}</span>
+                  </div>
+                  <div className="bg-white p-2 rounded border border-slate-200">
+                    <span className="text-[10px] text-slate-400 block">Cook's Distance</span>
+                    <span className={`text-sm font-bold ${activeDiag.cooksD > 0.5 ? 'text-rose-600' : 'text-blue-600'}`}>
+                      {activeDiag.cooksD.toFixed(3)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* 우측 산점도 및 통계 카드 */}
+          <div className="lg:col-span-8 space-y-5">
+            {/* 회귀 통계 요약 카드 */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
+              <div className="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm col-span-2 sm:col-span-1">
+                <div className="text-[11px] font-medium text-slate-500">회귀방정식 (ŷ)</div>
+                <div className="mt-1.5 text-sm font-extrabold text-slate-800 font-mono">
+                  {fullOLS.valid
+                    ? `${fullOLS.b0.toFixed(1)} ${fullOLS.b1 >= 0 ? '+' : '-'} ${Math.abs(fullOLS.b1).toFixed(2)}x`
+                    : '데이터 부족'}
+                </div>
+                <div className="text-[10px] text-slate-400 mt-0.5">표본 수 n = {points.length}</div>
+              </div>
+
+              <div className="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+                <div className="text-[11px] font-medium text-slate-500">상관계수 (r)</div>
+                <div className="mt-1.5 text-xl font-bold text-blue-600">
+                  {fullOLS.valid ? fullOLS.r.toFixed(3) : '-'}
+                </div>
+                <div className="text-[10px] text-slate-400 mt-0.5">선형 상관 강도</div>
+              </div>
+
+              <div className="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+                <div className="text-[11px] font-medium text-slate-500">결정계수 (R²)</div>
+                <div className="mt-1.5 text-xl font-bold text-indigo-600">
+                  {fullOLS.valid ? `${(fullOLS.r2 * 100).toFixed(1)}%` : '-'}
+                </div>
+                <div className="text-[10px] text-slate-400 mt-0.5">분산 설명력</div>
+              </div>
+
+              <div className="bg-white rounded-xl border border-slate-200 p-3.5 shadow-sm">
+                <div className="text-[11px] font-medium text-slate-500">잔차표준오차 (RSE)</div>
+                <div className="mt-1.5 text-xl font-bold text-slate-800">
+                  {fullOLS.valid && points.length > 2 ? fullOLS.rse.toFixed(2) : '-'}
+                </div>
+                <div className="text-[10px] text-slate-400 mt-0.5">평균 예측 오차</div>
+              </div>
+            </div>
+
+            {/* 인터랙티브 2D 산점도 캔버스 */}
+            <div className="bg-white rounded-xl border border-slate-200 p-5 shadow-sm">
+              <div className="flex flex-wrap justify-between items-center gap-2 mb-3">
+                <h3 className="text-sm font-bold text-slate-800">
+                  인터랙티브 2D 산점도 (점 크기 ∝ Cook's Distance)
+                </h3>
+                <div className="flex flex-wrap items-center gap-4 text-xs">
+                  <span className="flex items-center gap-1.5 text-slate-700">
+                    <span className="w-5 border-t-2 border-blue-600 inline-block"></span>
+                    전체 데이터 OLS
+                  </span>
+                  <span className="flex items-center gap-1.5 text-slate-500">
+                    <span className="w-5 border-t-2 border-dashed border-slate-400 inline-block"></span>
+                    선택점 제외 OLS
+                  </span>
+                </div>
+              </div>
+
+              <div className="relative select-none">
+                <svg
+                  ref={svgRef}
+                  viewBox={`0 0 ${W} ${H}`}
+                  onClick={handleCanvasClick}
+                  onPointerMove={handlePointerMove}
+                  onPointerUp={handlePointerUp}
+                  onPointerLeave={handlePointerUp}
+                  className={`w-full h-auto rounded-lg border border-slate-200 bg-slate-50/40 ${
+                    deleteMode ? 'cursor-not-allowed' : 'cursor-crosshair'
+                  }`}
+                >
+                  {/* 그리드 라인 */}
+                  {[0, 20, 40, 60, 80, 100].map((v) => (
+                    <g key={v}>
+                      <line
+                        x1={scaleX(v)}
+                        x2={scaleX(v)}
+                        y1={pad.top}
+                        y2={H - pad.bottom}
+                        stroke="#e2e8f0"
+                        strokeWidth="1"
+                      />
+                      <line
+                        x1={pad.left}
+                        x2={W - pad.right}
+                        y1={scaleY(v)}
+                        y2={scaleY(v)}
+                        stroke="#e2e8f0"
+                        strokeWidth="1"
+                      />
+                      <text
+                        x={scaleX(v)}
+                        y={H - pad.bottom + 16}
+                        textAnchor="middle"
+                        className="text-[10px] fill-slate-500"
+                      >
+                        {v}
+                      </text>
+                      <text
+                        x={pad.left - 8}
+                        y={scaleY(v) + 3}
+                        textAnchor="end"
+                        className="text-[10px] fill-slate-500"
+                      >
+                        {v}
+                      </text>
+                    </g>
+                  ))}
+
+                  {/* 선택점 제외 회귀직선 (점선) */}
+                  {withoutOLS.valid && (
+                    <line
+                      x1={scaleX(0)}
+                      y1={scaleY(withoutOLS.b0)}
+                      x2={scaleX(100)}
+                      y2={scaleY(withoutOLS.b0 + withoutOLS.b1 * 100)}
+                      stroke="#94a3b8"
+                      strokeWidth="2"
+                      strokeDasharray="6 4"
+                    />
+                  )}
+
+                  {/* 전체 데이터 회귀직선 (실선) */}
+                  {fullOLS.valid && (
+                    <line
+                      x1={scaleX(0)}
+                      y1={scaleY(fullOLS.b0)}
+                      x2={scaleX(100)}
+                      y2={scaleY(fullOLS.b0 + fullOLS.b1 * 100)}
+                      stroke="#2563eb"
+                      strokeWidth="2.6"
+                    />
+                  )}
+
+                  {/* 데이터 포인트 (Cook's D에 비례한 반지름) */}
+                  {points.map((pt) => {
+                    const diag = fullOLS.diagnostics.find((d) => d.id === pt.id);
+                    const cooksD = diag ? diag.cooksD : 0;
+                    const radius = Math.min(20, Math.max(5.5, 5.5 + Math.sqrt(cooksD) * 11));
+                    const isSelected = pt.id === activeId;
+
+                    return (
+                      <g
+                        key={pt.id}
+                        onPointerDown={(e) => handlePointDown(e, pt.id)}
+                        onContextMenu={(e) => handlePointContext(e, pt.id)}
+                        className={deleteMode ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing'}
+                      >
+                        {/* Cook's D 영향 반경 후광 */}
+                        {cooksD > 0.25 && (
+                          <circle
+                            cx={scaleX(pt.x)}
+                            cy={scaleY(pt.y)}
+                            r={radius + 4}
+                            fill="rgba(225, 29, 72, 0.14)"
+                          />
+                        )}
+                        <circle
+                          cx={scaleX(pt.x)}
+                          cy={scaleY(pt.y)}
+                          r={radius}
+                          fill={isSelected ? '#e11d48' : '#3b82f6'}
+                          fillOpacity={0.85}
+                          stroke={isSelected ? '#881337' : '#ffffff'}
+                          strokeWidth={isSelected ? 2.5 : 1.5}
+                        />
+                      </g>
+                    );
+                  })}
+                </svg>
+              </div>
+            </div>
+
+            {/* 한 줄 통계 인사이트 */}
+            <div className="bg-blue-50/80 border border-blue-200 rounded-xl px-4 py-3 flex items-start gap-3">
+              <span className="text-xs font-bold uppercase tracking-wider bg-blue-600 text-white px-2 py-0.5 rounded mt-0.5 shrink-0">
+                인사이트
+              </span>
+              <p className="text-xs sm:text-sm text-blue-950 leading-relaxed font-medium">{insight}</p>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    // ============================================================================
+    // 메인 대시보드 shell
+    // ============================================================================
+    const MODULES = [
+      { id: 'clt', label: '1. 중심극한정리(CLT) 실험실', short: '중심극한정리' },
+      { id: 'bayes', label: '2. 베이즈 정리 & 선별검사', short: '베이즈 정리' },
+      { id: 'power', label: '3. 가설검정 & 검정력(Power)', short: '가설검정·검정력' },
+      { id: 'regression', label: '4. 선형회귀 이상치·영향력', short: '회귀 이상치' },
+    ];
+
+    function App() {
+      const [activeTab, setActiveTab] = useState('clt');
+
+      return (
+        <div className="min-h-screen flex flex-col">
+          {/* 상단 헤더 & 네비게이션 탭 */}
+          <header className="bg-white border-b border-slate-200 sticky top-0 z-20">
+            <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+              <div className="flex flex-col md:flex-row md:items-center md:justify-between py-3.5 gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-lg bg-blue-600 text-white flex items-center justify-center font-extrabold text-sm shadow-xs">
+                    Σ
+                  </div>
+                  <div>
+                    <h1 className="text-base sm:text-lg font-extrabold text-slate-900 tracking-tight">
+                      통계학 인터랙티브 실험실
+                    </h1>
+                    <p className="text-[11px] text-slate-500">
+                      직관적인 시각화와 실시간 시뮬레이션으로 체험하는 핵심 통계 원리
+                    </p>
+                  </div>
+                </div>
+
+                {/* 상단 모듈 전환 탭 */}
+                <nav className="flex overflow-x-auto gap-1.5 bg-slate-100 p-1 rounded-xl border border-slate-200/70">
+                  {MODULES.map((m) => {
+                    const active = activeTab === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        onClick={() => setActiveTab(m.id)}
+                        className={`px-3.5 py-2 rounded-lg text-xs font-semibold whitespace-nowrap transition cursor-pointer ${
+                          active
+                            ? 'bg-white text-blue-700 shadow-xs border border-slate-200/80'
+                            : 'text-slate-600 hover:text-slate-900 hover:bg-white/50'
+                        }`}
+                      >
+                        <span className="hidden sm:inline">{m.label}</span>
+                        <span className="sm:hidden">{m.short}</span>
+                      </button>
+                    );
+                  })}
+                </nav>
+              </div>
+            </div>
+          </header>
+
+          {/* 메인 콘텐츠 영역 */}
+          <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
+            {activeTab === 'clt' && <ModuleCLT />}
+            {activeTab === 'bayes' && <ModuleBayes />}
+            {activeTab === 'power' && <ModulePower />}
+            {activeTab === 'regression' && <ModuleRegression />}
+          </main>
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
